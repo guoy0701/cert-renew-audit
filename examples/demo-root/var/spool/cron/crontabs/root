@@ -1,0 +1,2 @@
+# 假数据，演示用
+0 0 1 * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null

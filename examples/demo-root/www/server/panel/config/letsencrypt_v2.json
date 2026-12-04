@@ -1,0 +1,1 @@
+{"orders": {"a1": {"domains": ["blog.example", "old-shop.example"], "auth_type": "http", "auth_to": "/www/wwwroot/old-shop.example", "cert_timeout": 1800000000}}}
