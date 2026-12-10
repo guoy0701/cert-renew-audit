@@ -12,6 +12,15 @@ Let's Encrypt **2027-02-10** 起默认证书从 90 天改成 **64 天**，**2027
 
 只用 Python 3.8+ 标准库，单文件，MIT 许可。
 
+## 遇到这些报错，多半就是续期断了
+
+| 你看到的 | 先查 |
+|---|---|
+| 浏览器 `NET::ERR_CERT_DATE_INVALID` / “您的连接不是私密连接”；`curl: (60) SSL certificate problem: certificate has expired`；Java `PKIX path validation failed ... validity check failed` | `python cert_renew_audit.py check 域名` 看剩余天数和证书总有效期；`scan` 找停掉的定时任务和写死的天数 |
+| certbot 定时续期失败：`An authentication script must be provided with --manual-auth-hook when using the manual plugin non-interactively.` | 当初用 `--manual` 手动 DNS 验证签的证书，没有 hook 就永远续不上；看 `/etc/letsencrypt/renewal/域名.conf` 里是不是 `authenticator = manual`，改用 DNS 插件或 acme.sh 的 DNS API（本工具目前不单独报这一项） |
+| 宝塔里证书续签失败，提示部分域名验证失败 | 订单里有已经删掉的站点域名，整单失败；`scan` 会对照站点配置找出来 |
+| 一直没收到 Let's Encrypt 的到期提醒邮件 | 2025-06-04 起官方已停发提醒邮件，不是邮箱问题 |
+
 ## 不改任何文件
 
 本工具**只读**：不修改、不删除、不新建任何配置文件和证书，不重启服务，不调用 acme.sh/certbot，不向任何 CA 发请求。
