@@ -9,6 +9,7 @@ Let's Encrypt **2027-02-10** 起默认证书从 90 天改成 **64 天**，**2027
 - **ari**：按各项目官方更新日志判断客户端版本是否支持 ARI（让 CA 告诉客户端什么时候续）
 - **check**：连一遍域名，报剩余天数、到期日、签发方和证书总有效期
 - **pkg-scan**：解析 macOS .pkg 里的签名证书链，标出中间证书不是 Developer ID G2 的包（2027-02-01 起装不上）
+- **eku-scan**（0.2.0 新增）：找“拿公网证书当双向认证客户端证书”的配置。公网 CA 2026 年起不再签带 clientAuth 用途的证书（Let's Encrypt 2026-02-11 默认去掉、2026-07-08 彻底停），这类配置**续一次证书就断**，换别家公网 CA 也没用
 
 只用 Python 3.8+ 标准库，单文件，MIT 许可。
 
@@ -19,6 +20,7 @@ Let's Encrypt **2027-02-10** 起默认证书从 90 天改成 **64 天**，**2027
 | 浏览器 `NET::ERR_CERT_DATE_INVALID` / “您的连接不是私密连接”；`curl: (60) SSL certificate problem: certificate has expired`；Java `PKIX path validation failed ... validity check failed` | `python cert_renew_audit.py check 域名` 看剩余天数和证书总有效期；`scan` 找停掉的定时任务和写死的天数 |
 | certbot 定时续期失败：`An authentication script must be provided with --manual-auth-hook when using the manual plugin non-interactively.` | 当初用 `--manual` 手动 DNS 验证签的证书，没有 hook 就永远续不上；看 `/etc/letsencrypt/renewal/域名.conf` 里是不是 `authenticator = manual`，改用 DNS 插件或 acme.sh 的 DNS API（本工具目前不单独报这一项） |
 | 宝塔里证书续签失败，提示部分域名验证失败 | 订单里有已经删掉的站点域名，整单失败；`scan` 会对照站点配置找出来 |
+| 证书续期后，网站正常，但邮件中继、和合作方的双向认证接口、XMPP 服务器互联连不上；对端日志 `unsupported certificate purpose`、`certificate not valid for client authentication`，Go 报 `x509: certificate specifies an incompatible key usage`，Java `Extended key usage does not permit use for TLS client authentication` | 新证书没有 clientAuth 用途了。`python cert_renew_audit.py eku-scan` 找出所有拿公网证书当客户端证书的地方，改用私有 CA 签客户端证书 |
 | 一直没收到 Let's Encrypt 的到期提醒邮件 | 2025-06-04 起官方已停发提醒邮件，不是邮箱问题 |
 
 ## 不改任何文件
@@ -54,6 +56,33 @@ python3 cert_renew_audit.py ari
 # 4. 查 Mac 安装包（任何系统上都能跑，不需要 macOS）
 python3 cert_renew_audit.py pkg-scan ./dist ./release/MyApp-1.2.pkg
 ```
+
+### eku-scan：双向认证会不会在下次续期时断
+
+```bash
+# 扫本机 nginx / Postfix / HAProxy / Apache / Prosody / ejabberd 的默认配置目录
+sudo python3 cert_renew_audit.py eku-scan
+
+# 顺带扫代码仓库和脚本（找 curl --cert、requests 的 cert=）
+python3 cert_renew_audit.py eku-scan --path /srv/app --path /opt/scripts
+
+# 单独看几张证书的用途
+python3 cert_renew_audit.py eku-scan --cert /etc/letsencrypt/live/mx.example.com/cert.pem
+```
+
+它查三类问题：
+
+| 情况 | 级别 | 意思 |
+|---|---|---|
+| 配置里拿去当客户端证书的证书，用途只有 serverAuth | 严重 | 已经断了（或对端一开始校验用途就断） |
+| 当客户端证书的是公网 CA 证书，现在还带 clientAuth | 注意 | 下次续期就断，报告里给到期日 |
+| 你这边 `ssl_client_certificate` 用公网 CA 根证书校验对方 | 注意 | 对方续期后连不上你 |
+
+认的客户端证书配置：nginx `proxy_ssl_certificate` / `grpc_ssl_certificate` / `uwsgi_ssl_certificate`，Postfix `smtp_tls_cert_file` / `smtp_tls_chain_files`（`smtpd_` 开头的是服务器侧，不算），HAProxy `server ... crt`，Apache `SSLProxyMachineCertificateFile`，Prosody `certificate`（开了 s2s 时），ejabberd `certfiles`，脚本里的 `curl --cert/-E`，Python 的 `cert=`。路径里带变量的会列出来让你手动用 `--cert` 查。
+
+“公网 CA”按签发方名称关键字粗判（Let's Encrypt、DigiCert、Sectigo、GlobalSign、ZeroSSL、TrustAsia 等），自签名和不认识的签发方当私有 CA。示例报告见 [examples/sample-eku.md](examples/sample-eku.md)（用 `examples/eku-demo-root` 里的合成配置生成）。
+
+怎么改：客户端证书改由私有 CA 签（step-ca、OpenSSL 自建 CA，或对端指定的 CA），签的时候写上 `extendedKeyUsage = clientAuth`，把私有根证书交给对端加进信任列表；过渡期让对端同时信任新旧两套。只有双向认证里“出示客户端证书”的那一跳要改，网站 HTTPS 不用动。
 
 输出默认是中文 Markdown，加 `--json` 输出 JSON。`--now 2027-02-20` 可以按某一天演练。
 
@@ -126,26 +155,30 @@ xcrun stapler staple new.pkg
 - 疑似写死天数是按数字 + 关键词匹配的，会有误报，报告里都标“注意”让人工核对。
 - `check` 用运行机器自己的根证书库校验。报“unable to get local issuer certificate”多半是本机证书库不全，只算“注意”，请换机器或用 `openssl s_client` 复核。
 - 不覆盖 Kubernetes cert-manager、各云厂商托管证书、CDN 上的证书（CDN 的可以用 `check` 直接连域名看）。
+- `eku-scan` 只认上面列的配置写法；Java keystore、Go/Node 代码里加载的客户端证书、Envoy/Istio 的上游 TLS 配置不识别，请把证书导出成 PEM 后用 `--cert` 单独查。公网 CA 判断靠名称关键字，可能漏认小众 CA。
 
 ## 关键日期与来源
 
 | 日期 | 事件 | 来源 |
 |---|---|---|
 | 2025-06-04 | Let's Encrypt 停发到期提醒邮件 | https://letsencrypt.org/2025/06/26/expiration-notification-service-has-ended/ |
+| 2026-02-11 | Let's Encrypt 默认配置去掉 clientAuth | https://letsencrypt.org/2025/05/14/ending-tls-client-authentication/ |
+| 2026-06-15 | Chrome 根证书计划：此后新披露的中间 CA 只能签 serverAuth（Policy v1.8 第 1.3.2 节） | https://googlechrome.github.io/chromerootprogram/crp/policy |
+| 2026-07-08 | Let's Encrypt tlsclient 配置关停 | https://letsencrypt.org/2025/05/14/ending-tls-client-authentication/ |
 | 2027-02-01 | Apple 旧 Developer ID 中间证书到期 | https://developer.apple.com/news/?id=w4atic4c |
 | 2027-02-10 | Let's Encrypt 默认 64 天，授权复用期 10 天 | https://letsencrypt.org/2026/10/07/64-day-certs.html |
-| 2027-03-15 | 公网 TLS 证书最长 100 天（CA/B Forum SC-081v3） | https://cabforum.org/2025/04/11/ballot-sc081v3-introduce-schedule-of-reducing-validity-and-data-reuse-periods/ |
+| 2027-03-15 | 公网 TLS 证书最长 100 天（CA/B Forum SC-081v3）；同日起 Chrome 要求公网证书只带 serverAuth | https://cabforum.org/2025/04/11/ballot-sc081v3-introduce-schedule-of-reducing-validity-and-data-reuse-periods/ |
 | 2027-05-11 | 最后一批 90 天证书大约过期 | https://letsencrypt.org/2026/10/07/64-day-certs.html |
 | 2028-02-16 | Let's Encrypt 默认 45 天 | https://letsencrypt.org/2025/12/02/from-90-to-45/ |
 
 ## 开发
 
 ```bash
-python3 -m unittest -v test_cert_renew_audit   # 25 项，全部用临时目录里的合成配置和合成证书，不联网
+python3 -m unittest -v test_cert_renew_audit   # 33 项，全部用临时目录里的合成配置和合成证书，不联网
 python3 cert_renew_audit.py scan --root examples/demo-root --now 2027-01-20   # 看示例报告
 ```
 
-`examples/demo-root` 是一套合成的假服务器目录，`examples/sample-report.md` 是对它的扫描结果，`examples/sample-check.md` 是对 example.com 和 www.python.org 的一次联网演示。
+`examples/demo-root` 是一套合成的假服务器目录，`examples/sample-report.md` 是对它的扫描结果，`examples/sample-check.md` 是对 example.com 和 www.python.org 的一次联网演示，`examples/sample-eku.md` 是 `eku-scan --root examples/eku-demo-root --now 2026-12-11` 的结果。
 
 ## 作者
 

@@ -80,6 +80,31 @@ def make_xar(path, chain_ders, style="RSA"):
         f.write(struct.pack(">4sHHQQI", b"xar!", 28, 1, len(comp), len(toc), 1) + comp + b"\x00" * 300)
 
 
+
+# ---------------- eku-scan 用：带 EKU 扩展的合成证书
+EKU_OID = {"serverAuth": b"\x2b\x06\x01\x05\x05\x07\x03\x01", "clientAuth": b"\x2b\x06\x01\x05\x05\x07\x03\x02"}
+LE = [("C", "US"), ("O", "Let's Encrypt"), ("CN", "R12")]
+PRIV = [("O", "Example Internal"), ("CN", "Example Internal Client CA")]
+
+
+def make_cert_eku(subject, issuer, nb, na, eku=None):
+    alg = tlv(0x30, tlv(0x06, b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b") + tlv(0x05, b""))
+    ext = b""
+    if eku is not None:
+        val = tlv(0x30, b"".join(tlv(0x06, EKU_OID[k]) for k in eku))
+        ext = tlv(0xA3, tlv(0x30, tlv(0x30, tlv(0x06, b"\x55\x1d\x0f") + tlv(0x01, b"\xff") + tlv(0x04, tlv(0x03, b"\x05\xa0")))
+                            + tlv(0x30, tlv(0x06, b"\x55\x1d\x25") + tlv(0x04, val))))
+    tbs = tlv(0x30, tlv(0xA0, tlv(0x02, b"\x02")) + tlv(0x02, b"\x01") + alg + name(*issuer)
+              + tlv(0x30, asn_time(nb) + asn_time(na)) + name(*subject) + tlv(0x30, b"") + ext)
+    return tlv(0x30, tbs + alg + tlv(0x03, b"\x00"))
+
+
+def run_eku(fs, paths=None, certs=None):
+    rep = cra.Report(NOW, 64)
+    cra.scan_eku(rep, fs.root, paths, certs)
+    return rep
+
+
 class FakeFS:
     def __init__(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -436,6 +461,92 @@ class T(unittest.TestCase):
         rep = run(self.fs, lifetime=45)
         self.assertTrue(has(rep, "WARN", "x.test", "撞频率限制"))
 
+
+    # 26
+    def test_eku_parse(self):
+        self.assertEqual(cra.parse_cert(make_cert_eku([("CN", "a")], LE, d(2026, 12, 1), d(2027, 3, 1), ["serverAuth"]))["eku"], ["serverAuth"])
+        self.assertEqual(cra.parse_cert(make_cert_eku([("CN", "a")], LE, d(2026, 12, 1), d(2027, 3, 1),
+                                                      ["serverAuth", "clientAuth"]))["eku"], ["serverAuth", "clientAuth"])
+        self.assertIsNone(cra.parse_cert(make_cert([("CN", "a")], LE, d(2026, 12, 1), d(2027, 3, 1)))["eku"])
+
+    # 27
+    def test_eku_nginx_upstream_server_only_is_crit(self):
+        self.fs.w("/etc/ssl/le/api.pem", pem(make_cert_eku([("CN", "api.e.test")], LE, d(2026, 12, 20), d(2027, 3, 20), ["serverAuth"])))
+        self.fs.w("/etc/nginx/conf.d/up.conf", "location / {\n  proxy_pass https://partner;\n  proxy_ssl_certificate /etc/ssl/le/api.pem;\n}\n")
+        rep = run_eku(self.fs)
+        self.assertTrue(has(rep, "CRIT", "api.e.test", "没有 clientAuth", "unsupported certificate purpose"))
+        self.assertEqual(rep.exit_code(), 2)
+
+    # 28
+    def test_eku_postfix_still_dual_is_warn(self):
+        self.fs.w("/etc/letsencrypt/live/mx/fullchain.pem",
+                  pem(make_cert_eku([("CN", "mx.e.test")], LE, d(2026, 12, 1), d(2027, 2, 28), ["serverAuth", "clientAuth"])))
+        self.fs.w("/etc/postfix/main.cf", "smtpd_tls_cert_file = /etc/letsencrypt/live/mx/fullchain.pem\n"
+                  "smtp_tls_cert_file = /etc/letsencrypt/live/mx/fullchain.pem\n")
+        rep = run_eku(self.fs)
+        self.assertTrue(has(rep, "WARN", "mx.e.test", "下次续期"))
+        self.assertEqual(sum(1 for f in rep.findings if f["source"] == "Postfix"), 1)   # smtpd_ 是服务器侧，不算
+
+    # 29
+    def test_eku_private_ca_ok(self):
+        self.fs.w("/etc/haproxy/client.pem", pem(make_cert_eku([("CN", "svc")], PRIV, d(2026, 6, 1), d(2028, 6, 1), ["clientAuth"])))
+        self.fs.w("/etc/haproxy/haproxy.cfg", "backend b\n    server s1 10.0.0.2:443 ssl verify required ca-file /etc/haproxy/ca.pem crt /etc/haproxy/client.pem\n")
+        rep = run_eku(self.fs)
+        self.assertTrue(has(rep, "OK", "svc", "私有 CA"))
+        self.assertEqual(rep.exit_code(), 0)
+
+    # 30
+    def test_eku_verify_bundle_and_apache_without_verify(self):
+        self.fs.w("/etc/nginx/ca/partners.pem", pem(make_cert([("O", "Let's Encrypt"), ("CN", "R12")], [("O", "Internet Security Research Group"), ("CN", "ISRG Root X1")], d(2024, 3, 1), d(2027, 3, 1))))
+        self.fs.w("/etc/nginx/sites-enabled/in.conf", "ssl_verify_client on;\nssl_client_certificate /etc/nginx/ca/partners.pem;\n")
+        self.fs.w("/etc/apache2/sites-enabled/s.conf", "SSLCACertificateFile /etc/nginx/ca/partners.pem\n")
+        rep = run_eku(self.fs)
+        self.assertTrue(has(rep, "WARN", "R12", "会连不上你"))
+        self.assertFalse(any(f["source"] == "Apache" for f in rep.findings))
+
+    # 31
+    def test_eku_code_path_missing_file_and_variable(self):
+        code = os.path.join(self.fs.root, "repo")
+        self.fs.w("/repo/pay.py", "r = requests.post(url, cert=('/etc/pay/client.pem', '/etc/pay/client.key'))\n")
+        self.fs.w("/repo/sync.sh", "curl --cert $CERT https://x\ncurl -E ./c.pem https://y\n")
+        self.fs.w("/repo/c.pem", pem(make_cert_eku([("CN", "c")], LE, d(2026, 12, 1), d(2027, 1, 10), ["serverAuth"])))
+        rep = run_eku(self.fs, [code])
+        self.assertTrue(has(rep, "WARN", "client.pem", "读不到"))
+        self.assertTrue(has(rep, "CRIT", "已过期"))
+
+    # 32
+    def test_eku_prosody_and_cert_option(self):
+        self.fs.w("/etc/prosody/certs/x.pem", pem(make_cert_eku([("CN", "chat.e.test")], LE, d(2026, 12, 15), d(2027, 3, 15), ["serverAuth"])))
+        self.fs.w("/etc/prosody/prosody.cfg.lua", 'modules_enabled = { "s2s" }\ncertificate = "certs/x.pem"\n')
+        f = self.fs.w("/tmp/one.pem", pem(make_cert_eku([("CN", "one")], LE, d(2026, 12, 15), d(2027, 3, 15), ["serverAuth", "clientAuth"])))
+        rep = run_eku(self.fs, None, [f])
+        self.assertTrue(has(rep, "CRIT", "chat.e.test"))
+        self.assertTrue(has(rep, "WARN", "one", "下次续期就没了"))
+
+    # 33
+    def test_eku_main_readonly(self):
+        self.fs.w("/etc/ssl/le/api.pem", pem(make_cert_eku([("CN", "api")], LE, d(2026, 12, 20), d(2027, 3, 20), ["serverAuth"])))
+        self.fs.w("/etc/nginx/nginx.conf", "proxy_ssl_certificate /etc/ssl/le/api.pem;\n")
+        before = {}
+        for dp, _dn, fns in os.walk(self.fs.root):
+            for fn in fns:
+                pth = os.path.join(dp, fn)
+                before[pth] = (hashlib.sha256(open(pth, "rb").read()).hexdigest(), os.path.getmtime(pth))
+        out = os.path.join(tempfile.gettempdir(), "eku-test-report.md")
+        try:
+            self.assertEqual(cra.main(["eku-scan", "--root", self.fs.root, "--now", "2027-01-20", "-o", out]), 2)
+            txt = open(out, encoding="utf-8").read()
+            self.assertIn("2026-07-08", txt)
+            self.assertIn("unsupported certificate purpose", txt)
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+        after = {}
+        for dp, _dn, fns in os.walk(self.fs.root):
+            for fn in fns:
+                pth = os.path.join(dp, fn)
+                after[pth] = (hashlib.sha256(open(pth, "rb").read()).hexdigest(), os.path.getmtime(pth))
+        self.assertEqual(before, after)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

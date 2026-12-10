@@ -11,6 +11,7 @@ Let's Encrypt 2027-02-10 起默认证书从 90 天改成 64 天，2027-03-15 起
   check     连一遍域名，报剩余天数、签发方、证书总有效期
   ari       查某个客户端版本是否支持 ARI（ACME Renewal Information）
   pkg-scan  解析 macOS .pkg（xar）里的签名证书链，标出中间证书不是 Developer ID G2 的包
+  eku-scan  查双向认证里拿公网证书当客户端证书的配置：公网 CA 2026 年起停发 clientAuth，续一次就断
 
 退出码：0 没问题；1 有需要注意的项；2 有严重问题（会过期或已过期）；3 工具本身出错。
 MIT License.
@@ -29,7 +30,7 @@ import sys
 import zlib
 import xml.etree.ElementTree as ET
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 UTC = dt.timezone.utc
 
 # ---------------------------------------------------------------- 关键日期与 ARI 表
@@ -865,6 +866,10 @@ def cross_check(rep):
 
 
 # ---------------------------------------------------------------- X.509 DER 解析（只取主题、签发方、有效期）
+OID_EKU = b"\x55\x1d\x25"
+EKU_NAMES = {b"\x2b\x06\x01\x05\x05\x07\x03\x01": "serverAuth", b"\x2b\x06\x01\x05\x05\x07\x03\x02": "clientAuth",
+             b"\x2b\x06\x01\x05\x05\x07\x03\x03": "codeSigning", b"\x2b\x06\x01\x05\x05\x07\x03\x04": "emailProtection",
+             b"\x55\x1d\x25\x00": "anyExtendedKeyUsage"}
 OIDS = {b"\x55\x04\x03": "CN", b"\x55\x04\x0a": "O", b"\x55\x04\x0b": "OU", b"\x55\x04\x06": "C"}
 
 
@@ -940,9 +945,21 @@ def parse_cert(der):
         subject = _name(buf, kids[4][1], kids[4][2])
         nb = _time(val[0][0], buf[val[0][1]:val[0][2]])
         na = _time(val[1][0], buf[val[1][1]:val[1][2]])
+        eku = None   # None=没有 EKU 扩展（不限用途）；否则是用途列表
+        for tag, es, ee in kids[6:]:
+            if tag != 0xA3:
+                continue
+            for _t, xs, xe in _children(buf, *_children(buf, es, ee)[0][1:]):
+                parts = _children(buf, xs, xe)
+                if not parts or bytes(buf[parts[0][1]:parts[0][2]]) != OID_EKU:
+                    continue
+                octet = parts[-1]
+                inner = _children(buf, octet[1], octet[2])[0]
+                eku = [EKU_NAMES.get(bytes(buf[o[1]:o[2]]), "OID:" + bytes(buf[o[1]:o[2]]).hex())
+                       for o in _children(buf, inner[1], inner[2])]
     except (IndexError, ValueError, UnicodeDecodeError) as ex:
         raise ValueError("证书解析失败：%s" % ex)
-    return {"subject": subject, "issuer": issuer, "not_before": nb, "not_after": na}
+    return {"subject": subject, "issuer": issuer, "not_before": nb, "not_after": na, "eku": eku}
 
 
 def pem_to_ders(text):
@@ -962,6 +979,220 @@ def name_str(n, keys=("O", "CN")):
             if v not in parts:
                 parts.append(v)
     return " / ".join(parts)
+
+
+# ---------------------------------------------------------------- eku-scan：公网证书去掉 clientAuth 后双向认证会断在哪
+# 只按签发方组织名（O）/CN 关键字粗判“公网 CA”；自签名（签发方=主题）视为私有。核对日期 2026-12-11。
+PUBLIC_CA_HINTS = ("let's encrypt", "digicert", "sectigo", "comodo", "globalsign", "zerossl", "godaddy", "starfield",
+                   "amazon", "google trust services", "entrust", "geotrust", "rapidssl", "thawte", "trustasia",
+                   "certum", "buypass", "ssl.com", "encryption everywhere", "cpanel", "actalis", "harica",
+                   "microsoft azure rsa tls", "microsoft azure ecc tls", "cloudflare", "telesec", "swisssign",
+                   "e-tugra", "identrust", "certainly", "secom", "wotrus", "cfca",
+                   "internet security research group", "isrg root", "usertrust", "baltimore cybertrust", "quovadis")
+
+EKU_DATES = [
+    ("2026-02-11", "Let's Encrypt 默认配置不再带 clientAuth（之后续出来的证书都只能当服务器证书）",
+     "https://letsencrypt.org/2025/05/14/ending-tls-client-authentication/"),
+    ("2026-06-15", "Chrome 根证书计划：此后新披露的中间 CA 只能签 serverAuth；各家公网 CA 2026 年中前后陆续停发 clientAuth",
+     "https://googlechrome.github.io/chromerootprogram/crp/policy"),
+    ("2026-07-08", "Let's Encrypt 临时 tlsclient 配置关停，再也签不出带 clientAuth 的证书；最后一批 10 月初过期",
+     "https://letsencrypt.org/2025/05/14/ending-tls-client-authentication/"),
+    ("2027-03-15", "Chrome 根证书计划 v1.8：此后签发的公网 TLS 证书必须只带 serverAuth（所有公网 CA 的最后期限）",
+     "https://googlechrome.github.io/chromerootprogram/crp/policy"),
+]
+
+# (正则, 软件, 含义)；第 1 组是证书路径。role=client 表示“本机拿这张证书去连别人”
+CLIENT_CERT_RULES = [
+    (re.compile(r"^\s*(?:proxy|grpc|uwsgi)_ssl_certificate\s+([^;\s]+)\s*;", re.M), "nginx", "client"),
+    (re.compile(r"^\s*smtp_tls_cert_file\s*=\s*(\S+)", re.M), "Postfix", "client"),
+    (re.compile(r"^\s*smtp_tls_chain_files\s*=\s*([^,\s]+)", re.M), "Postfix", "client"),
+    (re.compile(r"^\s*SSLProxyMachineCertificateFile\s+\"?([^\"\s]+)", re.M | re.I), "Apache", "client"),
+    (re.compile(r"^\s*server\s+\S+\s+\S+.*?\bcrt\s+(\S+)", re.M), "HAProxy", "client"),
+    (re.compile(r"(?:^|\s)(?:--cert|-E)\s+[\"']?([^\s\"':]+\.(?:pem|crt|cer))", re.M), "curl", "client"),
+    (re.compile(r"\bcert\s*=\s*\(?\s*[rRbB]?[\"']([^\"']+\.(?:pem|crt|cer))[\"']"), "Python requests/httpx", "client"),
+    (re.compile(r"^\s*ssl_client_certificate\s+([^;\s]+)\s*;", re.M), "nginx", "verify"),
+    (re.compile(r"^\s*SSLCACertificateFile\s+\"?([^\"\s]+)", re.M | re.I), "Apache", "verify-maybe"),
+]
+XMPP_RULE = re.compile(r"^\s*certificates?\s*=\s*\"([^\"]+)\"", re.M)          # Prosody
+EJ_RULE = re.compile(r"^\s*-\s*\"?([^\"\s]+\.pem)\"?", re.M)                    # ejabberd certfiles 列表
+CONF_DIRS = ["etc/nginx", "etc/postfix", "etc/haproxy", "etc/apache2", "etc/httpd", "etc/prosody",
+             "etc/ejabberd", "opt/ejabberd/conf", "usr/local/nginx/conf", "www/server/nginx/conf",
+             "www/server/panel/vhost/nginx"]
+CONF_EXT = (".conf", ".cf", ".cfg", ".lua", ".yml", ".yaml", ".sh", ".py", ".env", ".ini", "")
+
+
+def is_public_ca(c):
+    if c["issuer"] == c["subject"]:
+        return False
+    txt = (name_str(c["issuer"], ("O", "CN")) or "").lower()
+    return any(h in txt for h in PUBLIC_CA_HINTS)
+
+
+def is_public_ca_cert(c):
+    """CA 包里的证书（根证书是自签名的）按主题和签发方关键字判断。"""
+    txt = ((name_str(c["subject"], ("O", "CN")) or "") + " " + (name_str(c["issuer"], ("O", "CN")) or "")).lower()
+    return any(h in txt for h in PUBLIC_CA_HINTS)
+
+
+def eku_text(eku):
+    return "没有 EKU 扩展（不限用途）" if eku is None else (", ".join(eku) or "空")
+
+
+def can_client(eku):
+    return eku is None or "clientAuth" in eku or "anyExtendedKeyUsage" in eku
+
+
+def load_certs_from(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(512 * 1024)
+    except OSError:
+        return None
+    text = raw.decode("latin-1")
+    ders = pem_to_ders(text) if "BEGIN CERTIFICATE" in text else ([raw] if raw[:1] == b"\x30" else [])
+    out = []
+    for d in ders:
+        try:
+            out.append(parse_cert(d))
+        except ValueError:
+            pass
+    return out
+
+
+def resolve(root, base_dir, p):
+    p = p.strip().strip("\"'")
+    if p.startswith("data:") or "$" in p or "{" in p:
+        return None
+    if re.match(r"^[A-Za-z]:[\\/]", p):
+        return p
+    if p.startswith("/"):
+        return rooted(root, p)
+    return os.path.normpath(os.path.join(base_dir, p))
+
+
+def judge_client_cert(rep, c, soft, where, path):
+    days = (c["not_after"] - rep.now).total_seconds() / 86400.0
+    who = "%s（签发方 %s，到期 %s）" % (name_str(c["subject"], ("CN",)) or "?", name_str(c["issuer"]) or "?",
+                                    c["not_after"].strftime("%Y-%m-%d"))
+    pub = is_public_ca(c)
+    if days < 0:
+        rep.add("CRIT", soft, where, "客户端证书 %s 已过期" % who,
+                "公网 CA 续出来的新证书不会再带 clientAuth，别指望续期解决；改用私有 CA 签发客户端证书" if pub else "")
+        return
+    if not can_client(c["eku"]):
+        rep.add("CRIT", soft, where,
+                "拿 %s 当客户端证书，但它的用途只有 %s，没有 clientAuth；对端校验用途时握手失败，"
+                "报 unsupported certificate purpose / incompatible key usage" % (who, eku_text(c["eku"])),
+                ("这是公网 CA 证书，续一次就丢了 clientAuth，换别家公网 CA 也一样；改用私有 CA（step-ca、"
+                 "OpenSSL 自建、对端指定的 CA）签带 clientAuth 的客户端证书，并把根证书交给对端"
+                 if pub else "重新签一张带 extendedKeyUsage=clientAuth 的证书"))
+        return
+    if pub:
+        rep.add("WARN", soft, where,
+                "客户端证书 %s 现在还带 clientAuth，剩 %.0f 天；下次续期后新证书不会再有 clientAuth，"
+                "那天起双向认证会断" % (who, days),
+                "到期前改用私有 CA 签客户端证书，先和对端约好信任哪个根；续期脚本里加一步 EKU 检查")
+        return
+    rep.add("OK", soft, where, "客户端证书 %s 用途 %s，签发方看着是私有 CA，不受公网 CA 停发 clientAuth 影响" % (
+        who, eku_text(c["eku"])))
+
+
+def judge_verify_bundle(rep, certs, soft, where, role):
+    pubs = [c for c in certs if is_public_ca_cert(c)]
+    if not pubs:
+        return
+    names = "、".join(sorted({name_str(c["subject"], ("CN",)) or name_str(c["subject"]) for c in pubs})[:4])
+    lv = "WARN" if role == "verify" else "INFO"
+    rep.add(lv, soft, where,
+            "用公网 CA（%s）校验对方的客户端证书；对方续期后拿不到带 clientAuth 的公网证书，会连不上你" % names,
+            "和对接方约定改用私有 CA（你签发或对方提供根证书），把 ssl_client_certificate 换成私有根；"
+            "过渡期两套根并存" if role == "verify" else
+            "这一行只在同时开了 SSLVerifyClient 时才是校验客户端证书；没开可以忽略")
+
+
+def iter_conf_files(root, extra):
+    seen = set()
+    starts = [os.path.join(root, d) for d in CONF_DIRS] + list(extra or [])
+    for st in starts:
+        if os.path.isfile(st):
+            cands = [st]
+        elif os.path.isdir(st):
+            cands = []
+            for dp, dns, fns in os.walk(st):
+                dns[:] = [x for x in dns if x not in ("node_modules", ".git", "__pycache__", "venv", ".venv")]
+                for fn in fns:
+                    if os.path.splitext(fn)[1].lower() in CONF_EXT:
+                        cands.append(os.path.join(dp, fn))
+        else:
+            continue
+        for p in cands:
+            ap = os.path.abspath(p)
+            if ap not in seen:
+                seen.add(ap)
+                yield ap
+
+
+def scan_eku(rep, root, extra_paths=None, cert_files=None):
+    hits = 0
+    for path in iter_conf_files(root, extra_paths):
+        text = read_text(path, 1024 * 1024)
+        if not text:
+            continue
+        base = os.path.dirname(path)
+        rules = list(CLIENT_CERT_RULES)
+        low = path.replace("\\", "/").lower()
+        if "prosody" in low and ("s2s" in text or "modules_enabled" in text):
+            rules.append((XMPP_RULE, "Prosody（服务器互联 s2s）", "client"))
+        if "ejabberd" in low and "certfiles" in text:
+            rules.append((EJ_RULE, "ejabberd（服务器互联 s2s）", "client"))
+        for rx, soft, role in rules:
+            for m in rx.finditer(text):
+                if soft == "Apache" and role == "verify-maybe" and not re.search(r"SSLVerifyClient\s+(require|optional)", text, re.I):
+                    continue
+                if role == "verify-maybe":
+                    role_eff = "verify"
+                else:
+                    role_eff = role
+                line = text.count("\n", 0, m.start()) + 1
+                where = "%s:%d" % (path, line)
+                cp = resolve(root, base, m.group(1))
+                if not cp:
+                    rep.add("INFO", soft, where, "证书路径 %s 含变量，没法静态解析" % m.group(1), "手动用 eku-scan --cert 指定文件再查一次")
+                    continue
+                hits += 1
+                certs = load_certs_from(cp)
+                if certs is None:
+                    rep.add("WARN", soft, where, "引用的证书文件 %s 读不到" % cp, "确认路径；用 --root 扫备份时路径要在备份里")
+                    continue
+                if not certs:
+                    rep.add("INFO", soft, where, "%s 里没解析出证书" % cp)
+                    continue
+                if role_eff == "client":
+                    judge_client_cert(rep, certs[0], soft, where, cp)
+                else:
+                    judge_verify_bundle(rep, certs, soft, where, role)
+    for cf in cert_files or []:
+        certs = load_certs_from(cf)
+        if not certs:
+            rep.add("WARN", "证书文件", cf, "读不到或没解析出证书")
+            continue
+        c = certs[0]
+        days = (c["not_after"] - rep.now).total_seconds() / 86400.0
+        pub = is_public_ca(c)
+        msg = "%s 用途：%s；签发方 %s（%s）；到期 %s（剩 %.0f 天）" % (
+            name_str(c["subject"], ("CN",)) or "?", eku_text(c["eku"]), name_str(c["issuer"]) or "?",
+            "公网 CA" if pub else "看着是私有 CA/自签", c["not_after"].strftime("%Y-%m-%d"), days)
+        if pub and can_client(c["eku"]) and c["eku"] is not None:
+            rep.add("WARN", "证书文件", cf, msg + "；还带 clientAuth，下次续期就没了",
+                    "如果这张证书被拿去做双向认证的客户端证书，到期前换私有 CA")
+        else:
+            rep.add("INFO", "证书文件", cf, msg, "" if can_client(c["eku"]) else "不能当客户端证书用")
+        hits += 1
+    if not hits:
+        rep.add("INFO", "eku-scan", root, "没找到把证书当客户端证书用的配置（nginx proxy_ssl_certificate、Postfix smtp_tls_cert_file、"
+                "HAProxy server crt、Apache SSLProxyMachineCertificateFile、Prosody/ejabberd、curl --cert、requests cert=）",
+                "配置在别处就用 --path 指定目录或文件；单独查证书用 --cert")
+    return hits
 
 
 # ---------------------------------------------------------------- 联网检查域名
@@ -1188,6 +1419,16 @@ def render_markdown(rep, title="证书续期自检报告", what="scan"):
         for f in infos:
             L.append("- [%s] `%s`：%s%s" % (f["source"], f["where"], f["msg"], ("。" + f["advice"]) if f["advice"] else ""))
         L.append("")
+    if what == "eku":
+        L.append("## 关键日期（公网证书去掉 clientAuth）")
+        L.append("")
+        L.append("| 日期 | 事件 | 来源 |")
+        L.append("|---|---|---|")
+        for d, e, s in EKU_DATES:
+            L.append("| %s | %s | %s |" % (d, e, s))
+        L.append("")
+        L.append("只有“拿公网证书当客户端证书”的那一跳会断；网站 HTTPS 本身不受影响。")
+        L.append("")
     if what == "scan":
         L.append("## 关键日期")
         L.append("")
@@ -1291,6 +1532,12 @@ def build_parser():
     a.add_argument("client", nargs="?", help="certbot / acme.sh / win-acme / lego / caddy / baota；不填列出全表")
     a.add_argument("ver", nargs="?")
 
+    e = sub.add_parser("eku-scan", help="查双向认证里拿公网证书当客户端证书的配置（公网 CA 已停发 clientAuth）")
+    common(e)
+    e.add_argument("--root", help="从这个目录当根开始找（默认 / 或系统盘）")
+    e.add_argument("--path", action="append", help="额外要扫的配置目录或文件（可多次，比如代码仓库、脚本目录）")
+    e.add_argument("--cert", action="append", help="单独查这张证书的用途（PEM/DER，可多次）")
+
     k = sub.add_parser("pkg-scan", help="查 macOS .pkg 的签名中间证书是不是 Developer ID G2")
     common(k)
     k.add_argument("paths", nargs="+", help=".pkg 文件或目录（递归找 .pkg）")
@@ -1325,6 +1572,10 @@ def main(argv=None):
                 return 3
             check_domains(rep, t, args.warn_days, args.crit_days, args.timeout)
             return emit(rep, args, "域名证书检查", "check")
+        if args.cmd == "eku-scan":
+            rep = Report(parse_now(args.now), 64)
+            scan_eku(rep, args.root or default_root(), args.path, args.cert)
+            return emit(rep, args, "双向认证客户端证书用途检查（clientAuth）", "eku")
         if args.cmd == "pkg-scan":
             rep = Report(parse_now(args.now), 64)
             scan_pkgs(rep, args.paths)
