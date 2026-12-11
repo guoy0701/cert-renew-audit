@@ -1,2 +1,2 @@
-smtpd_tls_cert_file = /etc/letsencrypt/live/mx.example.test/fullchain.pem
-smtp_tls_cert_file = /etc/letsencrypt/live/mx.example.test/fullchain.pem
+smtpd_tls_cert_file = /etc/pki/tls/mx.example.test.pem
+smtp_tls_cert_file = /etc/pki/tls/mx.example.test.pem

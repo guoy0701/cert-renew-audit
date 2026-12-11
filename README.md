@@ -20,7 +20,7 @@ Let's Encrypt **2027-02-10** 起默认证书从 90 天改成 **64 天**，**2027
 | 浏览器 `NET::ERR_CERT_DATE_INVALID` / “您的连接不是私密连接”；`curl: (60) SSL certificate problem: certificate has expired`；Java `PKIX path validation failed ... validity check failed` | `python cert_renew_audit.py check 域名` 看剩余天数和证书总有效期；`scan` 找停掉的定时任务和写死的天数 |
 | certbot 定时续期失败：`An authentication script must be provided with --manual-auth-hook when using the manual plugin non-interactively.` | 当初用 `--manual` 手动 DNS 验证签的证书，没有 hook 就永远续不上；看 `/etc/letsencrypt/renewal/域名.conf` 里是不是 `authenticator = manual`，改用 DNS 插件或 acme.sh 的 DNS API（本工具目前不单独报这一项） |
 | 宝塔里证书续签失败，提示部分域名验证失败 | 订单里有已经删掉的站点域名，整单失败；`scan` 会对照站点配置找出来 |
-| 证书续期后，网站正常，但邮件中继、和合作方的双向认证接口、XMPP 服务器互联连不上；对端日志 `unsupported certificate purpose`、`certificate not valid for client authentication`，Go 报 `x509: certificate specifies an incompatible key usage`，Java `Extended key usage does not permit use for TLS client authentication` | 新证书没有 clientAuth 用途了。`python cert_renew_audit.py eku-scan` 找出所有拿公网证书当客户端证书的地方，改用私有 CA 签客户端证书 |
+| 证书续期后，网站正常，但邮件中继、和合作方的双向认证接口、XMPP 服务器互联连不上；对端日志 `unsupported certificate purpose`（OpenSSL 1.1.1）/ `unsuitable certificate purpose`（OpenSSL 3.x，nginx 记成 `client SSL certificate verify error: (26:unsuitable certificate purpose)` 并回 `400 The SSL certificate error`），Postfix 记 `certificate verification failed for 主机[地址]: not designated for use as a client certificate`，Go 报 `x509: certificate specifies an incompatible key usage`，Java `Extended key usage does not permit use for TLS client authentication`；出示证书的一方看到 `alert unsupported certificate`（告警 43，前缀随 OpenSSL 版本是 sslv3、ssl/tls 或 tls） | 新证书没有 clientAuth 用途了。`python cert_renew_audit.py eku-scan` 找出所有拿公网证书当客户端证书的地方，改用私有 CA 签客户端证书 |
 | 一直没收到 Let's Encrypt 的到期提醒邮件 | 2025-06-04 起官方已停发提醒邮件，不是邮箱问题 |
 
 ## 不改任何文件
@@ -79,6 +79,8 @@ python3 cert_renew_audit.py eku-scan --cert /etc/letsencrypt/live/mx.example.com
 | 你这边 `ssl_client_certificate` 用公网 CA 根证书校验对方 | 注意 | 对方续期后连不上你 |
 
 认的客户端证书配置：nginx `proxy_ssl_certificate` / `grpc_ssl_certificate` / `uwsgi_ssl_certificate`，Postfix `smtp_tls_cert_file` / `smtp_tls_chain_files`（`smtpd_` 开头的是服务器侧，不算），HAProxy `server ... crt`，Apache `SSLProxyMachineCertificateFile`，Prosody `certificate`（开了 s2s 时），ejabberd `certfiles`，脚本里的 `curl --cert/-E`，Python 的 `cert=`。路径里带变量的会列出来让你手动用 `--cert` 查。
+
+注意“断”的样子各家不同：Go、Java、默认配置的 OpenSSL 程序直接握手失败；nginx 握手照样完成，但用途不对时回 400；Postfix 只把对方标成“证书未验证”，影响 `permit_tls_all_clientcerts`，开了 `smtpd_tls_req_ccert=yes` 且强制 TLS 时回 `421 4.7.1 … Client certificate not trusted` 断会话，按指纹放行的 `relay_clientcerts` 不看用途。
 
 “公网 CA”按签发方名称关键字粗判（Let's Encrypt、DigiCert、Sectigo、GlobalSign、ZeroSSL、TrustAsia 等），自签名和不认识的签发方当私有 CA。示例报告见 [examples/sample-eku.md](examples/sample-eku.md)（用 `examples/eku-demo-root` 里的合成配置生成）。
 

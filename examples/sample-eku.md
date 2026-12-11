@@ -8,9 +8,9 @@
 
 | 级别 | 来源 | 位置 | 问题 | 建议 |
 |---|---|---|---|---|
-| 严重 | nginx | `examples/eku-demo-root/etc/nginx/conf.d/partner-api.conf:4` | 拿 api.example.test（签发方 Let's Encrypt / R12，到期 2027-03-20） 当客户端证书，但它的用途只有 serverAuth，没有 clientAuth；对端校验用途时握手失败，报 unsupported certificate purpose / incompatible key usage | 这是公网 CA 证书，续一次就丢了 clientAuth，换别家公网 CA 也一样；改用私有 CA（step-ca、OpenSSL 自建、对端指定的 CA）签带 clientAuth 的客户端证书，并把根证书交给对端 |
+| 严重 | nginx | `examples/eku-demo-root/etc/nginx/conf.d/partner-api.conf:4` | 拿 api.example.test（签发方 Let's Encrypt / R12，到期 2027-03-01） 当客户端证书，但它的用途只有 serverAuth，没有 clientAuth；对端校验用途时会拒绝，OpenSSL 1.1.1 报 unsupported certificate purpose、3.x 报 unsuitable certificate purpose，Go 报 incompatible key usage | 这是公网 CA 证书，续一次就丢了 clientAuth，换别家公网 CA 也一样；改用私有 CA（step-ca、OpenSSL 自建、对端指定的 CA）签带 clientAuth 的客户端证书，并把根证书交给对端 |
 | 注意 | nginx | `examples/eku-demo-root/etc/nginx/conf.d/inbound-mtls.conf:4` | 用公网 CA（ISRG Root X1）校验对方的客户端证书；对方续期后拿不到带 clientAuth 的公网证书，会连不上你 | 和对接方约定改用私有 CA（你签发或对方提供根证书），把 ssl_client_certificate 换成私有根；过渡期两套根并存 |
-| 注意 | Postfix | `examples/eku-demo-root/etc/postfix/main.cf:2` | 客户端证书 mx.example.test（签发方 Let's Encrypt / R12，到期 2026-12-30） 现在还带 clientAuth，剩 19 天；下次续期后新证书不会再有 clientAuth，那天起双向认证会断 | 到期前改用私有 CA 签客户端证书，先和对端约好信任哪个根；续期脚本里加一步 EKU 检查 |
+| 注意 | Postfix | `examples/eku-demo-root/etc/postfix/main.cf:2` | 客户端证书 mx.example.test（签发方 GlobalSign nv-sa / GlobalSign GCC R3 DV TLS CA 2020，到期 2026-12-30） 现在还带 clientAuth，剩 19 天；下次续期后新证书不会再有 clientAuth，那天起双向认证会断 | 到期前改用私有 CA 签客户端证书，先和对端约好信任哪个根；续期脚本里加一步 EKU 检查 |
 
 ## 其他记录（不用处理）
 

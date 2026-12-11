@@ -1081,8 +1081,9 @@ def judge_client_cert(rep, c, soft, where, path):
         return
     if not can_client(c["eku"]):
         rep.add("CRIT", soft, where,
-                "拿 %s 当客户端证书，但它的用途只有 %s，没有 clientAuth；对端校验用途时握手失败，"
-                "报 unsupported certificate purpose / incompatible key usage" % (who, eku_text(c["eku"])),
+                "拿 %s 当客户端证书，但它的用途只有 %s，没有 clientAuth；对端校验用途时会拒绝，"
+                "OpenSSL 1.1.1 报 unsupported certificate purpose、3.x 报 unsuitable certificate purpose，"
+                "Go 报 incompatible key usage" % (who, eku_text(c["eku"])),
                 ("这是公网 CA 证书，续一次就丢了 clientAuth，换别家公网 CA 也一样；改用私有 CA（step-ca、"
                  "OpenSSL 自建、对端指定的 CA）签带 clientAuth 的客户端证书，并把根证书交给对端"
                  if pub else "重新签一张带 extendedKeyUsage=clientAuth 的证书"))
